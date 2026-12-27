@@ -1,0 +1,30 @@
+name: M98Capture
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+targets:
+  M98Capture:
+    type: application
+    platform: iOS
+    sources:
+      - path: M98Capture
+        excludes:
+          - Info.plist
+          - M98Capture.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.M98Capture
+        PRODUCT_NAME: "$(TARGET_NAME)"
+        INFOPLIST_FILE: M98Capture/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: M98Capture/M98Capture.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_STRICT_CONCURRENCY: minimal
