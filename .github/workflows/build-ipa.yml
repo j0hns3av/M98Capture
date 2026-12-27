@@ -23,7 +23,7 @@ jobs:
       - name: Build app (no code signing)
         run: |
           set -o pipefail
-          xcodebuild \
+          xcodebuild -quiet \
             -project M98Capture.xcodeproj \
             -scheme M98Capture \
             -configuration Release \
