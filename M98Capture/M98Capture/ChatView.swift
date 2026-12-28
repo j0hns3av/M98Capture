@@ -6,16 +6,48 @@ final class ChatModel: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var input = ""
     @Published var isSending = false
+    @Published var isCapturing = false
     @Published var errorText: String?
     @Published var pendingImage: Data?
 
     func send(config: AssistantConfig) async {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || pendingImage != nil, !isSending else { return }
+        guard !text.isEmpty || pendingImage != nil, !isSending, !isCapturing else { return }
         let question = text.isEmpty ? "Что на фото?" : text
-        messages.append(ChatMessage(role: .user, text: question, imageJPEG: pendingImage))
+        let image = pendingImage
         input = ""
         pendingImage = nil
+        await perform(question: question, image: image, config: config)
+    }
+
+    /// Снимает новое фото с очков и сразу спрашивает модель, что на нём видно.
+    func captureAndAsk(
+        glasses: GlassesController,
+        config: AssistantConfig,
+        question: String = "Что передо мной?"
+    ) async {
+        guard !isSending, !isCapturing else { return }
+        errorText = nil
+        guard config.isReady else {
+            errorText = "Заполните адрес API, ключ и модель в настройках (шестерёнка справа сверху)."
+            return
+        }
+        isCapturing = true
+        let photo = await glasses.captureForQuestion()
+        isCapturing = false
+        guard let photo else {
+            errorText = "Не удалось получить фото: \(glasses.status)"
+            return
+        }
+        guard let jpeg = photo.jpegData(compressionQuality: 0.8) else {
+            errorText = "Не удалось подготовить фото к отправке."
+            return
+        }
+        await perform(question: question, image: jpeg, config: config)
+    }
+
+    private func perform(question: String, image: Data?, config: AssistantConfig) async {
+        messages.append(ChatMessage(role: .user, text: question, imageJPEG: image))
         errorText = nil
         isSending = true
         defer { isSending = false }
@@ -47,7 +79,7 @@ final class ChatModel: ObservableObject {
 
 struct ChatView: View {
     @EnvironmentObject private var glasses: GlassesController
-    @StateObject private var chat = ChatModel()
+    @EnvironmentObject private var chat: ChatModel
     @State private var showSettings = false
 
     @AppStorage("assistant.baseURL") private var baseURL = AssistantConfig.defaultBaseURL
@@ -109,11 +141,11 @@ struct ChatView: View {
                         messageBubble(message)
                             .id(message.id)
                     }
-                    if chat.isSending {
+                    if chat.isSending || chat.isCapturing {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Модель думает…")
+                            Text(chat.isCapturing ? "Снимаю фото с очков…" : "Модель думает…")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -134,6 +166,13 @@ struct ChatView: View {
             }
             .onChange(of: chat.isSending) { sending in
                 if sending {
+                    withAnimation {
+                        proxy.scrollTo("bottom", anchor: .bottom)
+                    }
+                }
+            }
+            .onChange(of: chat.isCapturing) { capturing in
+                if capturing {
                     withAnimation {
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
@@ -228,7 +267,6 @@ struct ChatView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .font(.title3)
                     }
                     .accessibilityLabel("Убрать фото")
                 }
@@ -236,7 +274,7 @@ struct ChatView: View {
             }
 
             HStack(alignment: .bottom, spacing: 8) {
-                if let photo = glasses.photo, chat.pendingImage == nil, !chat.isSending {
+                if let photo = glasses.photo, chat.pendingImage == nil, !chat.isSending, !chat.isCapturing {
                     Button {
                         chat.pendingImage = photo.jpegData(compressionQuality: 0.8)
                     } label: {
@@ -249,14 +287,14 @@ struct ChatView: View {
                 TextField("Спросите что-нибудь…", text: $chat.input, axis: .vertical)
                     .lineLimit(1...4)
                     .textFieldStyle(.roundedBorder)
-                    .disabled(chat.isSending)
+                    .disabled(chat.isSending || chat.isCapturing)
 
                 Button {
                     Task {
                         await chat.send(config: config)
                     }
                 } label: {
-                    if chat.isSending {
+                    if chat.isSending || chat.isCapturing {
                         ProgressView()
                             .controlSize(.small)
                     } else {
@@ -264,7 +302,7 @@ struct ChatView: View {
                             .font(.title2)
                     }
                 }
-                .disabled(chat.isSending || (chat.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && chat.pendingImage == nil))
+                .disabled(chat.isSending || chat.isCapturing || (chat.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && chat.pendingImage == nil))
                 .accessibilityLabel("Отправить")
             }
             .padding(.horizontal, 12)
@@ -361,4 +399,5 @@ struct AssistantSettingsView: View {
 #Preview {
     ChatView()
         .environmentObject(GlassesController())
+        .environmentObject(ChatModel())
 }
