@@ -53,6 +53,22 @@ final class GlassesController: NSObject, ObservableObject {
     private var wifiFailure: String?
     private var batteryPercent: Int?
     private let http = GlassesHTTP()
+    private static let lastDeviceKey = "glasses.lastPeripheralUUID"
+    private var reconnectTask: Task<Void, Never>?
+
+    private var savedPeripheralID: UUID? {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: Self.lastDeviceKey) else { return nil }
+            return UUID(uuidString: raw)
+        }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue.uuidString, forKey: Self.lastDeviceKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.lastDeviceKey)
+            }
+        }
+    }
 
     override init() {
         super.init()
@@ -104,8 +120,15 @@ final class GlassesController: NSObject, ObservableObject {
 
     func connect(_ device: DiscoveredGlasses) {
         guard central.state == .poweredOn else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        beginConnect(device.peripheral, name: device.name)
+    }
+
+    @discardableResult
+    private func beginConnect(_ peripheral: CBPeripheral, name: String) -> Int {
         stopScan()
-        if let old = activePeripheral, old !== device.peripheral {
+        if let old = activePeripheral, old !== peripheral {
             old.delegate = nil
             central.cancelPeripheralConnection(old)
         }
@@ -117,29 +140,96 @@ final class GlassesController: NSObject, ObservableObject {
 
         connectGeneration += 1
         let generation = connectGeneration
-        activePeripheral = device.peripheral
-        device.peripheral.delegate = self
+        activePeripheral = peripheral
+        peripheral.delegate = self
         isConnecting = true
-        status = "Подключаюсь к \(device.name)…"
-        log("Подключение к \(device.name)…")
-        central.connect(device.peripheral, options: nil)
+        status = "Подключаюсь к \(name)…"
+        log("Подключение к \(name)…")
+        central.connect(peripheral, options: nil)
 
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             guard let self,
                   self.connectGeneration == generation,
                   self.isConnecting,
-                  self.activePeripheral === device.peripheral else { return }
-            self.central.cancelPeripheralConnection(device.peripheral)
+                  self.activePeripheral === peripheral else { return }
+            self.central.cancelPeripheralConnection(peripheral)
             self.resetConnection()
-            self.status = "Не удалось подключиться к \(device.name) за 12 секунд."
-            self.log("Таймаут подключения к \(device.name)")
+            self.status = "Не удалось подключиться к \(name) за 12 секунд."
+            self.log("Таймаут подключения к \(name)")
         }
+        return generation
+    }
+
+    /// Ищет очки, с которыми приложение работало в прошлый раз, и подключается к ним автоматически.
+    @discardableResult
+    private func connectSavedDeviceIfAny() -> Bool {
+        guard let identifier = savedPeripheralID,
+              let peripheral = central.retrievePeripherals(withIdentifiers: [identifier]).first else {
+            return false
+        }
+        log("Найдены последние очки. Подключаюсь автоматически…")
+        let generation = beginConnect(peripheral, name: peripheral.name ?? "M98")
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 13_000_000_000)
+            guard let self,
+                  self.connectGeneration == generation,
+                  !self.isConnected,
+                  !self.isConnecting,
+                  !self.isScanning else { return }
+            self.status = "Очки не ответили. Ищу их заново…"
+            self.startScan()
+        }
+        return true
+    }
+
+    /// После неожиданного обрыва пробует переподключиться к тем же очкам несколько раз.
+    private func scheduleAutoReconnect(identifier: UUID) {
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            let delays: [UInt64] = [2, 4, 6, 10, 15]
+            for (index, delay) in delays.enumerated() {
+                guard let self, !Task.isCancelled else { return }
+                self.status = "Связь с очками потеряна. Переподключаюсь… (попытка \(index + 1) из \(delays.count))"
+                self.log("Автопереподключение: попытка \(index + 1) из \(delays.count)")
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard !Task.isCancelled else { return }
+                guard self.central.state == .poweredOn,
+                      !self.isConnected,
+                      !self.isConnecting,
+                      !self.isBusy,
+                      self.activePeripheral == nil else { return }
+                guard let peripheral = self.central.retrievePeripherals(withIdentifiers: [identifier]).first else {
+                    continue
+                }
+                let generation = self.beginConnect(peripheral, name: peripheral.name ?? "M98")
+                let connected = await self.waitForConnect(generation: generation, timeoutSeconds: 12)
+                if connected {
+                    self.log("Автопереподключение: связь восстановлена")
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, !self.isConnected else { return }
+            self.status = "Не удалось переподключиться к очкам. Нажмите «Сканировать»."
+        }
+    }
+
+    private func waitForConnect(generation: Int, timeoutSeconds: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if isConnected { return true }
+            if connectGeneration != generation || !isConnecting { return false }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return isConnected
     }
 
     func disconnect() {
         guard !isBusy else { return }
         stopScan()
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        savedPeripheralID = nil
         connectGeneration += 1
         let peripheral = activePeripheral
         activePeripheral = nil
@@ -314,10 +404,24 @@ final class GlassesController: NSObject, ObservableObject {
     // MARK: - Съёмка и получение снимка
 
     func captureAndFetch() {
-        guard !isBusy else { return }
-        guard isConnected, serviceFound else {
+        Task { [weak self] in
+            _ = await self?.captureForQuestion()
+        }
+    }
+
+    /// Снимает фото и забирает его по Wi‑Fi. Возвращает снимок или nil; причина остаётся в status.
+    func captureForQuestion() async -> UIImage? {
+        guard !isBusy else {
+            status = "Идёт другая операция с очками. Подождите."
+            return nil
+        }
+        guard isConnected else {
+            status = "Очки не подключены по Bluetooth."
+            return nil
+        }
+        guard serviceFound else {
             status = "Команда недоступна: сервис EyeVue не найден."
-            return
+            return nil
         }
         isBusy = true
         photo = nil
@@ -325,12 +429,9 @@ final class GlassesController: NSObject, ObservableObject {
         photoIsEnhanced = false
         hotspot = nil
         status = "Снимаю фото в память очков…"
-
-        Task { [weak self] in
-            guard let self else { return }
-            await self.runCaptureFlow()
-            self.isBusy = false
-        }
+        await runCaptureFlow()
+        isBusy = false
+        return photo
     }
 
     private func runCaptureFlow() async {
@@ -362,13 +463,20 @@ final class GlassesController: NSObject, ObservableObject {
         log("Сеть очков: \(ssid)")
 
         var joined = false
-        do {
-            try await GlassesHTTP.joinHotspot(ssid: ssid, password: info.password)
-            joined = true
-            log("Телефон подключён к \(ssid)")
-            status = "Телефон в сети очков. Ищу список файлов…"
-        } catch {
-            log("Автоподключение к \(ssid) не удалось: \(error.localizedDescription)")
+        for attempt in 0..<2 {
+            do {
+                try await GlassesHTTP.joinHotspot(ssid: ssid, password: info.password)
+                joined = true
+                log("Телефон подключён к \(ssid)")
+                status = "Телефон в сети очков. Ищу список файлов…"
+                break
+            } catch {
+                log("Автоподключение к \(ssid) не удалось (попытка \(attempt + 1)): \(error.localizedDescription)")
+                status = "Не удалось подключиться к Wi‑Fi очков. Пробую ещё раз…"
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        if !joined {
             status = "Подключите телефон к Wi‑Fi «\(ssid)» вручную (пароль \(info.password)). Ищу очки…"
         }
 
@@ -378,18 +486,38 @@ final class GlassesController: NSObject, ObservableObject {
             GlassesHTTP.leaveHotspot(ssid: info.ssid)
         }
 
-        if joined {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        let manifestResult = await findManifestWithRetry(ssid: ssid, password: info.password, joined: joined)
+        guard let found = manifestResult.location else {
+            let detail = manifestResult.error ?? "очки не ответили по Wi‑Fi"
+            log("Wi‑Fi-передача: \(detail)")
+            status = "Не удалось забрать фото: \(detail)"
+            return
         }
 
         do {
-            let found = try await http.findManifest(timeoutSeconds: 60)
             guard let item = found.manifest.newestPhoto else {
                 throw TransferError.noPhoto
             }
             log("Список: \(found.manifest.items.count) файлов, IP \(found.host), T-серия: \(found.isTSeries)")
             status = "Скачиваю \(item.fileName)…"
-            let data = try await http.downloadPhoto(host: found.host, item: item)
+
+            var data: Data?
+            var downloadError: Error?
+            for attempt in 0..<2 {
+                do {
+                    data = try await http.downloadPhoto(host: found.host, item: item)
+                    break
+                } catch {
+                    downloadError = error
+                    log("Скачивание не удалось (попытка \(attempt + 1)): \(error.localizedDescription)")
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    }
+                }
+            }
+            guard let data else {
+                throw downloadError ?? TransferError.downloadFailed(item.fileName)
+            }
             guard let image = UIImage(data: data) else {
                 throw TransferError.notAnImage
             }
@@ -405,6 +533,33 @@ final class GlassesController: NSObject, ObservableObject {
             log("Wi‑Fi-передача: \(error.localizedDescription)")
             status = "Не удалось забрать фото: \(error.localizedDescription)"
         }
+    }
+
+    /// Ищет список файлов. Если очки не ответили, переподключает Wi‑Fi и пробует ещё раз.
+    private func findManifestWithRetry(ssid: String, password: String, joined: Bool) async -> (location: EyevueManifestLocation?, error: String?) {
+        if joined {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        var lastError: String?
+        for attempt in 0..<2 {
+            do {
+                let location = try await http.findManifest(timeoutSeconds: 45)
+                return (location, nil)
+            } catch {
+                lastError = error.localizedDescription
+                log("Очки не ответили по Wi‑Fi (попытка \(attempt + 1)): \(lastError ?? "")")
+                if attempt == 0 {
+                    status = "Очки не ответили. Переподключаю Wi‑Fi очков и пробую снова…"
+                    do {
+                        try await GlassesHTTP.joinHotspot(ssid: ssid, password: password)
+                    } catch {
+                        log("Повторное автоподключение к \(ssid) не удалось: \(error.localizedDescription)")
+                    }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                }
+            }
+        }
+        return (nil, lastError)
     }
 
     private func saveToDocuments(_ data: Data) {
@@ -610,8 +765,10 @@ private extension GlassesController {
         bluetoothState = state
         switch state {
         case .poweredOn:
-            if !isConnected && !isConnecting {
-                startScan()
+            if !isConnected && !isConnecting && !isScanning {
+                if !connectSavedDeviceIfAny() {
+                    startScan()
+                }
             }
         case .poweredOff:
             handleBluetoothUnavailable("Bluetooth выключен. Включите его и повторите поиск.")
@@ -661,6 +818,7 @@ private extension GlassesController {
         }
         connectGeneration += 1
         isConnecting = false
+        savedPeripheralID = peripheral.identifier
         connectedName = peripheral.name ?? foundNames[peripheral.identifier] ?? "M98"
         status = "Bluetooth подключён. Ищу сервис AA12…"
         log("Подключено: \(connectedName ?? "—"). Ищу сервис AA12")
@@ -678,13 +836,16 @@ private extension GlassesController {
     func didDisconnect(_ peripheral: CBPeripheral, message: String?) {
         guard activePeripheral === peripheral else { return }
         let wasBusy = isBusy
+        let identifier = peripheral.identifier
         log("BLE-связь потеряна: \(message ?? "без ошибки")")
         resetConnection()
-        if !wasBusy {
-            hotspot = nil
-            status = "Связь с очками потеряна. Нажмите «Сканировать»."
-        } else {
+        hotspot = nil
+        if wasBusy {
             status = "BLE-связь потеряна. Wi‑Fi-передача может продолжиться."
+        } else if identifier == savedPeripheralID, central.state == .poweredOn {
+            scheduleAutoReconnect(identifier: identifier)
+        } else {
+            status = "Связь с очками потеряна. Нажмите «Сканировать»."
         }
     }
 
