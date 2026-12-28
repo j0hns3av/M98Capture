@@ -198,7 +198,7 @@ final class GlassesController: NSObject, ObservableObject {
         if characteristic.properties.contains(.write) {
             type = .withResponse
         } else if characteristic.properties.contains(.writeWithoutResponse) {
-            type = .writeWithoutResponse
+            type = .withoutResponse
         } else {
             return false
         }
