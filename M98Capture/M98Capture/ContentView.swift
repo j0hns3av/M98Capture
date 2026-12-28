@@ -2,8 +2,19 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
+    var onOpenChat: () -> Void = {}
+
     @EnvironmentObject private var glasses: GlassesController
+    @EnvironmentObject private var chat: ChatModel
     @State private var showLog = false
+
+    @AppStorage("assistant.baseURL") private var baseURL = AssistantConfig.defaultBaseURL
+    @AppStorage("assistant.apiKey") private var apiKey = ""
+    @AppStorage("assistant.model") private var model = AssistantConfig.defaultModel
+
+    private var config: AssistantConfig {
+        AssistantConfig(baseURL: baseURL, apiKey: apiKey, model: model)
+    }
 
     var body: some View {
         NavigationStack {
@@ -160,6 +171,24 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!glasses.canCapture)
 
+                Button {
+                    onOpenChat()
+                    Task {
+                        await chat.captureAndAsk(glasses: glasses, config: config)
+                    }
+                } label: {
+                    Label("Спросить ИИ: что передо мной?", systemImage: "sparkles")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!glasses.canCapture || chat.isSending || chat.isCapturing)
+
+                if !config.isReady {
+                    Text("Чтобы спросить ИИ по фото, укажите адрес API, ключ и модель: вкладка «Чат» → шестерёнка.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Text("Приложение снимет обычный снимок в память очков, включит их Wi‑Fi, скачает самый свежий JPG и сохранит копию в «Файлы» → M98Capture.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -313,4 +342,5 @@ struct ContentView: View {
 #Preview {
     ContentView()
         .environmentObject(GlassesController())
+        .environmentObject(ChatModel())
 }
